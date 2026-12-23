@@ -1,1 +1,20 @@
-frontend/frontend/node_modules/
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+venv/
+.venv/
+
+# Local data (downloaded documents, uploads, FAISS index)
+data/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+npm-debug.log*

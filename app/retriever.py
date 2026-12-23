@@ -10,6 +10,7 @@ import json
 import math
 import re
 import string
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -52,6 +53,26 @@ def _bm25_scores(query_tokens: list[str], chunks: list[dict],
     return scores
 
 
+_MODEL_CACHE: dict[str, SentenceTransformer] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def get_shared_model(model_name: str) -> SentenceTransformer:
+    """Load each embedding model once per process and reuse it.
+
+    Per-request temporary indexes previously constructed a fresh
+    SentenceTransformer for every /query or /query-file call; sharing the
+    (read-only) model keeps memory flat without changing retrieval results.
+    """
+    with _MODEL_CACHE_LOCK:
+        model = _MODEL_CACHE.get(model_name)
+        if model is None:
+            logger.info(f"Loading embedding model: {model_name}")
+            model = SentenceTransformer(model_name)
+            _MODEL_CACHE[model_name] = model
+        return model
+
+
 class Retriever:
     """
     Hybrid retriever: dense semantic (bge) + sparse keyword (BM25).
@@ -69,8 +90,7 @@ class Retriever:
         chunks_path: Path | None = None,
         alpha: float = 0.6,
     ):
-        logger.info(f"Loading embedding model: {model_name}")
-        self.model = SentenceTransformer(model_name)
+        self.model = get_shared_model(model_name)
         self.dim = self.model.get_sentence_embedding_dimension()
         self.index: faiss.IndexFlatIP | None = None
         self.chunks: list[dict] = []
