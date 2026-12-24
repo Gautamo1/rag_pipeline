@@ -1,4 +1,5 @@
 # Policy RAG Pipeline
+**Portfolio:** [gautamo1.github.io](https://gautamo1.github.io) — case studies, architecture diagrams and verification notes.
 
 FastAPI service + React UI for Retrieval-Augmented Generation over policy documents.
 
