@@ -131,6 +131,8 @@ class Retriever:
             raise RuntimeError("Index not built. Call build_index() or load() first.")
 
         n = self.index.ntotal
+        if n == 0:
+            return []
 
         # ── Semantic scores (all chunks) ─────────────────────────
         q_emb = self.model.encode(
@@ -139,8 +141,14 @@ class Retriever:
             convert_to_numpy=True,
         ).astype(np.float32)
 
-        sem_scores, _ = self.index.search(q_emb, n)
-        sem = sem_scores[0]                          # shape (n,)
+        sem_scores, sem_indices = self.index.search(q_emb, n)
+        # FAISS returns (score, index) pairs sorted by score, not in chunk
+        # order. Map each score back to its chunk index before fusing with the
+        # chunk-ordered BM25 scores.
+        sem = np.zeros(n, dtype=np.float32)
+        for score, idx in zip(sem_scores[0], sem_indices[0]):
+            if 0 <= int(idx) < n:
+                sem[int(idx)] = float(score)
 
         # ── Keyword scores ───────────────────────────────────────
         q_tokens = _tokenize(query)

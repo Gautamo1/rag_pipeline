@@ -27,8 +27,38 @@ class FileTooLargeError(ValueError):
     """Raised when a stream exceeds the configured byte limit."""
 
 
+class RemoteDownloadDisabledError(ValueError):
+    """Raised when unrestricted remote downloads are not explicitly enabled."""
+
+
 class UnsupportedFilenameError(ValueError):
     """Raised when an uploaded filename is empty, unsafe, or the wrong type."""
+
+
+def ensure_remote_download_allowed(
+    allowed_hosts: Iterable[str] | None,
+    allow_unrestricted: bool,
+) -> None:
+    """Refuse unrestricted remote fetching unless explicitly configured.
+
+    Remote downloads are allowed when either:
+
+    - an allowlist of hostnames is configured (restricted fetching), or
+    - the caller explicitly opts in to unrestricted public URLs.
+
+    The URL SSRF guard is still applied to every request/redirect hop in both
+    cases, but the default posture must not fetch arbitrary remote hosts.
+    """
+    if any(h and h.strip() for h in (allowed_hosts or ())):
+        return
+    if allow_unrestricted:
+        return
+    raise RemoteDownloadDisabledError(
+        "Remote URL downloads are disabled by default. Configure "
+        "ALLOWED_DOWNLOAD_HOSTS to allow specific hosts, or set "
+        "ALLOW_UNRESTRICTED_DOWNLOAD=true to opt in to unrestricted "
+        "public downloads."
+    )
 
 
 def is_global_ip(value: str) -> bool:

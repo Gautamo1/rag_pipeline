@@ -11,8 +11,8 @@ FastAPI service + React UI for Retrieval-Augmented Generation over policy docume
 ## Security model and limits
 
 - **No authentication or per-user isolation.** Anyone who can reach the API can upload documents (persisted under `data/docs/`) and trigger model inference. Bind to loopback (`API_HOST=127.0.0.1`, the `.env.example` default) or place it behind an authenticating proxy/firewall. Do not expose it publicly as-is.
-- **`/query` URL downloads are SSRF-guarded.** Only `http://` and `https://` URLs without embedded credentials are accepted; hostnames must resolve exclusively to globally routable IP addresses (loopback, private, link-local/cloud-metadata, CGNAT, multicast and reserved ranges are rejected); redirects are followed manually with each hop re-validated; optional `ALLOWED_DOWNLOAD_HOSTS` allowlist; responses are capped at `MAX_DOWNLOAD_BYTES` (default 25 MiB).
-  - Residual risk: DNS is resolved immediately before the request, so a hostile resolver could rebind between validation and connect. Use `ALLOWED_DOWNLOAD_HOSTS` and/or egress filtering where that matters.
+- **`/query` remote URL downloads are disabled by default.** Unrestricted remote fetching requires an explicit opt-in (`ALLOW_UNRESTRICTED_DOWNLOAD=true`); the recommended mode is a host allowlist (`ALLOWED_DOWNLOAD_HOSTS=...`). When enabled, downloads are SSRF-guarded: only `http://` and `https://` URLs without embedded credentials are accepted; hostnames must resolve exclusively to globally routable IP addresses (loopback, private, link-local/cloud-metadata, CGNAT, multicast and reserved ranges are rejected); redirects are followed manually with each hop re-validated; responses are capped at `MAX_DOWNLOAD_BYTES` (default 25 MiB).
+  - Residual risk: even with the guard, DNS is resolved immediately before the request, so a hostile resolver could rebind between validation and connect. Prefer `ALLOWED_DOWNLOAD_HOSTS` and/or egress filtering; leave `ALLOW_UNRESTRICTED_DOWNLOAD=false` unless you accept that risk.
 - **Uploads are validated.** `/ingest` and `/query-file` accept only `.pdf`, `.docx`, `.doc`, `.txt`, `.md`; filenames are reduced to a safe basename (no path traversal); `/ingest` stores files directly under `data/docs/`; uploads are capped at `MAX_UPLOAD_BYTES` (default 25 MiB). HTML disguised as a document is rejected.
 - **Static frontend mount is conditional.** The API imports and runs even before `frontend/dist` is built; the SPA is served from `frontend/dist` when present.
 - `.env` is gitignored; `.env.example` documents all settings and contains no secrets.
@@ -28,7 +28,7 @@ rag_pipeline/
 │   ├── retriever.py     # shared bge-base embeddings + FAISS-GPU/CPU hybrid retrieval
 │   └── generator.py     # Mistral-7B reader (FlashAttn2 optional, torch.compile optional)
 ├── scripts/build_index.py
-├── tests/               # pytest suite (security + API, no GPU models required)
+├── tests/               # pytest suite (security + API + retrieval scoring; no GPU models required)
 ├── frontend/            # React + Vite UI
 ├── requirements.txt     # full service stack (CPU/ROCm setup)
 ├── requirements-dev.txt # lightweight test/CI stack (no torch/transformers)
@@ -37,9 +37,16 @@ rag_pipeline/
 
 ## Setup on AMD MI300X / ROCm
 
-### 1. Install ROCm PyTorch
+### 1. Create a virtual environment and install ROCm PyTorch
 
-Install PyTorch matching your ROCm version (check with `rocminfo | grep ROCm`). Do **not** reinstall torch from `requirements.txt` — it assumes a pre-installed ROCm build.
+Do this inside the virtual environment you will run the app from — later steps install into it.
+
+```bash
+python3 -m venv venv
+source venv/bin/activate          # Windows: venv\Scripts\activate
+```
+
+Install PyTorch matching your ROCm version (check with `rocminfo | grep ROCm`). Do **not** reinstall torch from `requirements.txt` - it assumes a pre-installed ROCm build.
 
 ```bash
 # Example for ROCm 6.x; adjust to your installed ROCm version
@@ -50,20 +57,20 @@ python -c "import torch; print(torch.cuda.is_available(), torch.version.hip)"
 
 ### 2. Optional: Flash Attention 2
 
-Only needed if you set `ATTN_IMPL=flash_attention_2`. The default `.env.example` uses `eager`, which works everywhere.
+Only needed if you set `ATTN_IMPL=flash_attention_2`. The default `.env.example` uses `eager`, which works everywhere. Install it into the same active venv.
 
 ```bash
 pip install packaging ninja
 git clone https://github.com/ROCmSoftwarePlatform/flash-attention
 cd flash-attention
 GPU_ARCHS=gfx942 pip install -e . --no-build-isolation   # gfx942 = MI300X; gfx90a = MI250X
+cd ..
 ```
 
 ### 3. Install Python dependencies
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate          # Windows: venv\Scripts\activate
+# with the same venv activated
 pip install -r requirements.txt   # includes the ML stack; faiss-cpu works for retrieval
 cp .env.example .env              # edit as needed
 ```
@@ -105,7 +112,8 @@ A systemd unit example is included in `rag-api.service`.
 | `MAX_DOWNLOAD_BYTES` | `26214400` | Max `/query` download size in bytes |
 | `MAX_UPLOAD_BYTES` | `26214400` | Max `/ingest` and `/query-file` upload size in bytes |
 | `MAX_DOWNLOAD_REDIRECTS` | `5` | Max redirects per `/query` download |
-| `ALLOWED_DOWNLOAD_HOSTS` | unset | Optional comma-separated hostname allowlist for `/query` downloads |
+| `ALLOWED_DOWNLOAD_HOSTS` | unset | Comma-separated host allowlist for `/query` downloads (enables restricted remote fetch) |
+| `ALLOW_UNRESTRICTED_DOWNLOAD` | `false` | Explicit opt-in to unrestricted public `/query` downloads; leave `false` to keep remote fetch disabled unless an allowlist is set |
 
 ## API endpoints
 
@@ -125,7 +133,7 @@ A systemd unit example is included in `rag-api.service`.
 
 ### `POST /query`
 
-Downloads a document from a public URL, indexes it temporarily in memory, and answers one or more questions about **that document**. The request body is **not** the persisted index.
+Downloads a document from a public URL, indexes it temporarily in memory, and answers one or more questions about **that document**. The request body is **not** the persisted index. Remote fetching is disabled by default: set `ALLOWED_DOWNLOAD_HOSTS` (restricted) or `ALLOW_UNRESTRICTED_DOWNLOAD=true` (explicit opt-in) before calling this endpoint; otherwise it returns `403`. Prefer `/query-file` for local uploads.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/query \
@@ -152,7 +160,7 @@ curl -X POST http://127.0.0.1:8000/query \
 }
 ```
 
-`url` must be http(s) and resolve only to public IP addresses (see security model). `top_k` is optional (`1`–`20`).
+`url` must be http(s), pass the remote-download policy (allowlist configured or explicit opt-in), and resolve only to public IP addresses (see security model). `top_k` is optional (`1`–`20`).
 
 ### `POST /ingest`
 
@@ -187,7 +195,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Current verified result in the remediation environment: **75 passed** — `tests/test_security.py` (SSRF/IP classification, filename sanitization, size-limited writes) and `tests/test_api_endpoints.py` (blocked URL schemes/targets, traversal/unsupported uploads, HTML rejection, upload size cap, invalid question payloads, sanitized response filename).
+Current verified result in the remediation environment: **81 passed** - `tests/test_security.py` (SSRF/IP classification, default-disabled remote download policy, filename sanitization, size-limited writes), `tests/test_api_endpoints.py` (blocked URL schemes/targets, default-disabled `/query` remote fetch, traversal/unsupported uploads, HTML rejection, upload size cap, invalid question payloads, sanitized response filename), and `tests/test_retriever.py` (FAISS result-index alignment with chunk order before BM25 score fusion, keyword/semantic weighting, empty index; FAISS/model stubbed, NumPy from `requirements-dev.txt`).
 
 Frontend:
 
@@ -195,10 +203,10 @@ Frontend:
 cd frontend
 npm ci
 npm run build
-npm audit
+npm audit --omit=dev
 ```
 
-The frontend production build passes and `npm audit --omit=dev` reports **0 vulnerabilities** in runtime dependencies. No frontend test suite exists in this repository. The dev-only toolchain still reports 2 advisories in `esbuild`/`vite` 5.x (1 moderate, 1 critical, dev-only); fixing them requires a breaking Vite 5 → 8 major upgrade, which was deliberately not performed in this remediation pass.
+The frontend production build passes and `npm audit --omit=dev` reports **0 vulnerabilities** in runtime dependencies. No frontend test suite exists in this repository. The dev-only toolchain still reports 2 advisories in `esbuild`/`vite` 5.x (1 moderate, 1 critical, dev-only), so a plain `npm audit` exits non-zero; fixing them requires a breaking Vite 5 to 8 major upgrade, which was deliberately not performed in this remediation pass.
 
 ## Performance notes (MI300X)
 

@@ -5,8 +5,10 @@ import pytest
 
 from app.security import (
     FileTooLargeError,
+    RemoteDownloadDisabledError,
     UnsupportedFilenameError,
     UnsafeURLError,
+    ensure_remote_download_allowed,
     is_global_ip,
     sanitize_upload_filename,
     validate_public_url,
@@ -57,6 +59,19 @@ def test_is_global_ip_accepts_public_addresses(addr):
 )
 def test_is_global_ip_rejects_non_public_values(addr):
     assert is_global_ip(addr) is False
+
+
+def test_remote_downloads_blocked_without_allowlist_or_opt_in():
+    with pytest.raises(RemoteDownloadDisabledError, match="disabled by default"):
+        ensure_remote_download_allowed(None, False)
+    with pytest.raises(RemoteDownloadDisabledError):
+        ensure_remote_download_allowed([], False)
+
+
+def test_remote_downloads_allowed_with_allowlist_or_explicit_opt_in():
+    ensure_remote_download_allowed(["example.org"], False)
+    ensure_remote_download_allowed(None, True)
+    ensure_remote_download_allowed(["example.org"], True)
 
 
 def test_validate_public_url_accepts_public_host():

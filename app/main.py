@@ -22,8 +22,10 @@ from app.security import (
     DEFAULT_MAX_BYTES,
     SUPPORTED_DOCUMENT_EXTS,
     FileTooLargeError,
+    RemoteDownloadDisabledError,
     UnsupportedFilenameError,
     UnsafeURLError,
+    ensure_remote_download_allowed,
     sanitize_upload_filename,
     validate_public_url,
     write_stream_limited,
@@ -56,6 +58,13 @@ ALLOWED_DOWNLOAD_HOSTS = [
     for h in os.getenv("ALLOWED_DOWNLOAD_HOSTS", "").split(",")
     if h.strip()
 ] or None
+# Remote /query downloads are disabled unless a host allowlist is configured
+# or the operator explicitly opts in to unrestricted public URLs.
+ALLOW_UNRESTRICTED_DOWNLOAD = os.getenv("ALLOW_UNRESTRICTED_DOWNLOAD", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 
 class AppState:
@@ -153,12 +162,14 @@ def _download_file(url: str, dest_dir: Path) -> Path:
     - the hostname must resolve exclusively to globally routable addresses
       (loopback, private, link-local/metadata and reserved IPs are rejected);
     - redirects are followed manually and every hop is re-validated;
-    - optional ``ALLOWED_DOWNLOAD_HOSTS`` allowlist;
+    - remote fetching is disabled by default unless ``ALLOWED_DOWNLOAD_HOSTS``
+      restricts hosts or ``ALLOW_UNRESTRICTED_DOWNLOAD=true`` explicitly opts
+      in to unrestricted public downloads;
     - response body is capped at ``MAX_DOWNLOAD_BYTES``.
 
     Residual risk: DNS is resolved just before the request, so a hostile
-    resolver could rebind between validation and connect. Use the allowlist
-    or egress filtering where that matters.
+    resolver could rebind between validation and connect. Prefer the
+    allowlist and/or egress filtering where that matters.
     """
     import requests
 
@@ -175,8 +186,14 @@ def _download_file(url: str, dest_dir: Path) -> Path:
         for _hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
             try:
                 validate_public_url(current, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS)
+                ensure_remote_download_allowed(
+                    ALLOWED_DOWNLOAD_HOSTS,
+                    ALLOW_UNRESTRICTED_DOWNLOAD,
+                )
             except UnsafeURLError as exc:
                 raise HTTPException(400, f"Blocked URL: {exc}")
+            except RemoteDownloadDisabledError as exc:
+                raise HTTPException(403, str(exc))
 
             resp = session.get(current, timeout=30, allow_redirects=False, stream=True)
             if resp.is_redirect or resp.is_permanent_redirect:
@@ -442,28 +459,57 @@ async def ingest(files: list[UploadFile] = File(...)):
             raise HTTPException(400, "Invalid upload path")
         destinations.append((upload, dest))
 
-    for upload, dest in destinations:
+    # Stage uploads first: nothing is written into the live docs directory
+    # until every file passes validation and the size limit.
+    written: list[tuple[Path, Path | None]] = []
+    with tempfile.TemporaryDirectory(prefix=".upload-", dir=docs_root) as staging:
+        staging_root = Path(staging)
+        staged: list[tuple[Path, Path]] = []
+        for index, (upload, dest) in enumerate(destinations):
+            staged_path = staging_root / f"{index}.tmp"
+            try:
+                write_stream_limited(
+                    iter(lambda: upload.file.read(1024 * 1024), b""),
+                    staged_path,
+                    MAX_UPLOAD_BYTES,
+                )
+            except FileTooLargeError as exc:
+                raise HTTPException(413, str(exc))
+            staged.append((staged_path, dest))
+
         try:
-            write_stream_limited(
-                iter(lambda: upload.file.read(1024 * 1024), b""),
-                dest,
-                MAX_UPLOAD_BYTES,
-            )
-        except FileTooLargeError as exc:
-            raise HTTPException(413, str(exc))
+            for index, (staged_path, dest) in enumerate(staged):
+                backup: Path | None = None
+                if dest.exists():
+                    backup = staging_root / f"{index}.bak"
+                    dest.replace(backup)
+                staged_path.replace(dest)
+                written.append((dest, backup))
 
-    from app.ingestion import ingest_directory, save_chunks
-    from app.retriever import Retriever
+            from app.ingestion import ingest_directory, save_chunks
+            from app.retriever import Retriever
 
-    chunks = ingest_directory(docs_root, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
-    if not chunks:
-        raise HTTPException(422, "No text could be extracted.")
+            chunks = ingest_directory(docs_root, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+            if not chunks:
+                raise HTTPException(422, "No text could be extracted.")
 
-    save_chunks(chunks, CHUNKS_PATH)
-    new_retriever = Retriever(model_name=EMBED_MODEL)
-    new_retriever.build_index(chunks)
-    new_retriever.save(INDEX_PATH, CHUNKS_PATH)
-    state.retriever = new_retriever
+            save_chunks(chunks, CHUNKS_PATH)
+            new_retriever = Retriever(model_name=EMBED_MODEL)
+            new_retriever.build_index(chunks)
+            new_retriever.save(INDEX_PATH, CHUNKS_PATH)
+            state.retriever = new_retriever
+        except BaseException:
+            # Roll back uploads (restoring any overwritten originals) when the
+            # rebuild fails, so a rejected batch leaves docs intact.
+            for dest, backup in reversed(written):
+                try:
+                    if backup is not None and backup.exists():
+                        backup.replace(dest)
+                    elif dest.exists():
+                        dest.unlink()
+                except OSError:
+                    pass
+            raise
     return {"message": "Index rebuilt", "total_chunks": len(chunks)}
 
 

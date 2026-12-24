@@ -48,6 +48,24 @@ def test_query_rejects_empty_questions(client):
     assert response.status_code == 422
 
 
+def test_query_blocks_remote_fetch_by_default(client, monkeypatch):
+    monkeypatch.setattr(main, "ALLOWED_DOWNLOAD_HOSTS", None)
+    monkeypatch.setattr(main, "ALLOW_UNRESTRICTED_DOWNLOAD", False)
+    monkeypatch.setattr(
+        main,
+        "validate_public_url",
+        lambda url, allowed_hosts=None: object(),
+    )
+
+    response = client.post(
+        "/query",
+        json={"url": "https://example.com/policy.pdf", "questions": ["What is this?"]},
+    )
+    assert response.status_code == 403
+    assert "disabled by default" in response.json()["detail"]
+    assert "ALLOWED_DOWNLOAD_HOSTS" in response.json()["detail"]
+
+
 def _fake_ingestion_modules(monkeypatch):
     fake_ingestion = types.ModuleType("app.ingestion")
     fake_ingestion.ingest_directory = lambda *a, **k: [
