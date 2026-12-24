@@ -10,6 +10,7 @@ import json
 import math
 import re
 import string
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -52,6 +53,26 @@ def _bm25_scores(query_tokens: list[str], chunks: list[dict],
     return scores
 
 
+_MODEL_CACHE: dict[str, SentenceTransformer] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def get_shared_model(model_name: str) -> SentenceTransformer:
+    """Load each embedding model once per process and reuse it.
+
+    Per-request temporary indexes previously constructed a fresh
+    SentenceTransformer for every /query or /query-file call; sharing the
+    (read-only) model keeps memory flat without changing retrieval results.
+    """
+    with _MODEL_CACHE_LOCK:
+        model = _MODEL_CACHE.get(model_name)
+        if model is None:
+            logger.info(f"Loading embedding model: {model_name}")
+            model = SentenceTransformer(model_name)
+            _MODEL_CACHE[model_name] = model
+        return model
+
+
 class Retriever:
     """
     Hybrid retriever: dense semantic (bge) + sparse keyword (BM25).
@@ -69,8 +90,7 @@ class Retriever:
         chunks_path: Path | None = None,
         alpha: float = 0.6,
     ):
-        logger.info(f"Loading embedding model: {model_name}")
-        self.model = SentenceTransformer(model_name)
+        self.model = get_shared_model(model_name)
         self.dim = self.model.get_sentence_embedding_dimension()
         self.index: faiss.IndexFlatIP | None = None
         self.chunks: list[dict] = []
@@ -111,6 +131,8 @@ class Retriever:
             raise RuntimeError("Index not built. Call build_index() or load() first.")
 
         n = self.index.ntotal
+        if n == 0:
+            return []
 
         # ── Semantic scores (all chunks) ─────────────────────────
         q_emb = self.model.encode(
@@ -119,8 +141,14 @@ class Retriever:
             convert_to_numpy=True,
         ).astype(np.float32)
 
-        sem_scores, _ = self.index.search(q_emb, n)
-        sem = sem_scores[0]                          # shape (n,)
+        sem_scores, sem_indices = self.index.search(q_emb, n)
+        # FAISS returns (score, index) pairs sorted by score, not in chunk
+        # order. Map each score back to its chunk index before fusing with the
+        # chunk-ordered BM25 scores.
+        sem = np.zeros(n, dtype=np.float32)
+        for score, idx in zip(sem_scores[0], sem_indices[0]):
+            if 0 <= int(idx) < n:
+                sem[int(idx)] = float(score)
 
         # ── Keyword scores ───────────────────────────────────────
         q_tokens = _tokenize(query)

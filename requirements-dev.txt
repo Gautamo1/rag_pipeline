@@ -1,0 +1,13 @@
+# Lightweight test/CI dependencies for the web + security layer and retrieval
+# scoring tests. The GPU/ML stack (torch, transformers, sentence-transformers,
+# faiss) is not needed to run these tests and is intentionally excluded here;
+# numpy is used only for the FAISS/model-stubbed retrieval score fusion tests.
+fastapi==0.140.13
+python-multipart==0.0.32
+pydantic==2.13.4
+python-dotenv==1.2.2
+requests==2.34.2
+loguru==0.8.0
+numpy==2.4.6
+pytest==9.1.1
+httpx==0.28.1

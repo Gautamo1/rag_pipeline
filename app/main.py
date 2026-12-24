@@ -5,20 +5,31 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import tempfile
-import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from loguru import logger
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+
+from app.security import (
+    DEFAULT_MAX_BYTES,
+    SUPPORTED_DOCUMENT_EXTS,
+    FileTooLargeError,
+    RemoteDownloadDisabledError,
+    UnsupportedFilenameError,
+    UnsafeURLError,
+    ensure_remote_download_allowed,
+    sanitize_upload_filename,
+    validate_public_url,
+    write_stream_limited,
+)
 
 load_dotenv()
 
@@ -38,7 +49,22 @@ TEMPERATURE      = float(os.getenv("TEMPERATURE", "0.1"))
 DO_SAMPLE        = os.getenv("DO_SAMPLE","false").lower() == "true"
 COMPILE_MODEL    = os.getenv("COMPILE_MODEL","true").lower() == "true"
 
-SUPPORTED_EXTS = {".pdf", ".docx", ".doc", ".txt", ".md"}
+SUPPORTED_EXTS = set(SUPPORTED_DOCUMENT_EXTS)
+MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(DEFAULT_MAX_BYTES)))
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(DEFAULT_MAX_BYTES)))
+MAX_DOWNLOAD_REDIRECTS = int(os.getenv("MAX_DOWNLOAD_REDIRECTS", "5"))
+ALLOWED_DOWNLOAD_HOSTS = [
+    h.strip().lower()
+    for h in os.getenv("ALLOWED_DOWNLOAD_HOSTS", "").split(",")
+    if h.strip()
+] or None
+# Remote /query downloads are disabled unless a host allowlist is configured
+# or the operator explicitly opts in to unrestricted public URLs.
+ALLOW_UNRESTRICTED_DOWNLOAD = os.getenv("ALLOW_UNRESTRICTED_DOWNLOAD", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 
 class AppState:
@@ -115,6 +141,12 @@ class IndexStats(BaseModel):
 # ── Helpers ──────────────────────────────────────────────────────
 
 def _gdrive_direct_url(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return url
+    if host not in ("drive.google.com", "docs.google.com"):
+        return url
     m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", url)
     if not m:
         m = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", url)
@@ -124,55 +156,114 @@ def _gdrive_direct_url(url: str) -> str:
 
 
 def _download_file(url: str, dest_dir: Path) -> Path:
-    """
-    Always download first, then detect type from magic bytes.
-    Never rejects based on URL — works for extensionless URLs
-    like SBI, insurance portals, Drive links, etc.
-    """
-    if "drive.google.com" in url:
-        url = _gdrive_direct_url(url)
-        logger.info(f"Resolved Google Drive URL → {url}")
+    """Download a document from a user-supplied URL with SSRF protections.
 
-    # ── Step 1: download to a raw temp file ──────────────────────
+    - only http/https URLs without embedded credentials;
+    - the hostname must resolve exclusively to globally routable addresses
+      (loopback, private, link-local/metadata and reserved IPs are rejected);
+    - redirects are followed manually and every hop is re-validated;
+    - remote fetching is disabled by default unless ``ALLOWED_DOWNLOAD_HOSTS``
+      restricts hosts or ``ALLOW_UNRESTRICTED_DOWNLOAD=true`` explicitly opts
+      in to unrestricted public downloads;
+    - response body is capped at ``MAX_DOWNLOAD_BYTES``.
+
+    Residual risk: DNS is resolved just before the request, so a hostile
+    resolver could rebind between validation and connect. Prefer the
+    allowlist and/or egress filtering where that matters.
+    """
+    import requests
+
+    current = _gdrive_direct_url(url)
     raw = dest_dir / "download.tmp"
-    ct_header, cd_header = "", ""
+    resp = None
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/pdf,*/*",
+    })
+
     try:
-        import requests
-        session = requests.Session()
-        session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept": "application/pdf,*/*",
-        })
-        resp = session.get(url, timeout=30, allow_redirects=True, stream=True)
+        for _hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
+            try:
+                validate_public_url(current, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS)
+                ensure_remote_download_allowed(
+                    ALLOWED_DOWNLOAD_HOSTS,
+                    ALLOW_UNRESTRICTED_DOWNLOAD,
+                )
+            except UnsafeURLError as exc:
+                raise HTTPException(400, f"Blocked URL: {exc}")
+            except RemoteDownloadDisabledError as exc:
+                raise HTTPException(403, str(exc))
+
+            resp = session.get(current, timeout=30, allow_redirects=False, stream=True)
+            if resp.is_redirect or resp.is_permanent_redirect:
+                location = resp.headers.get("Location")
+                resp.close()
+                resp = None
+                if not location:
+                    raise HTTPException(400, "Redirect response is missing a Location header")
+                current = urljoin(current, location)
+                continue
+            break
+        else:
+            raise HTTPException(400, "Too many redirects while downloading file")
+
         resp.raise_for_status()
         ct_header = resp.headers.get("Content-Type", "").lower()
         cd_header = resp.headers.get("Content-Disposition", "")
+
+        content_length = resp.headers.get("Content-Length")
+        if content_length and content_length.isdigit() and int(content_length) > MAX_DOWNLOAD_BYTES:
+            raise HTTPException(
+                413,
+                f"File exceeds the maximum allowed size of {MAX_DOWNLOAD_BYTES} bytes",
+            )
+
+        total = 0
         with open(raw, "wb") as f:
             for chunk in resp.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"File exceeds the maximum allowed size of {MAX_DOWNLOAD_BYTES} bytes",
+                    )
                 f.write(chunk)
     except HTTPException:
+        raw.unlink(missing_ok=True)
         raise
-    except Exception as e:
-        raise HTTPException(400, f"Could not download file: {e}")
+    except UnsafeURLError as exc:
+        raw.unlink(missing_ok=True)
+        raise HTTPException(400, f"Blocked URL: {exc}")
+    except Exception as exc:
+        raw.unlink(missing_ok=True)
+        logger.warning(f"Download failed: {type(exc).__name__}")
+        raise HTTPException(400, "Could not download file")
+    finally:
+        if resp is not None:
+            resp.close()
 
     size_kb = raw.stat().st_size // 1024
-    snippet  = raw.read_bytes()[:16]
+    with raw.open("rb") as fh:
+        snippet = fh.read(64)
 
-    # ── Step 2: reject HTML error pages ──────────────────────────
-    if b"<html" in snippet.lower() or b"<!doct" in snippet.lower():
+    # Reject HTML error pages (including Google Drive virus-scan interstitials).
+    lowered = snippet.lower()
+    if b"<html" in lowered or b"<!doct" in lowered:
+        raw.unlink(missing_ok=True)
         raise HTTPException(
             400,
             "Server returned an HTML page instead of a file. "
-            "If using Google Drive, share as 'Anyone with the link'."
+            "If using Google Drive, share as 'Anyone with the link'.",
         )
 
-    # ── Step 3: determine extension ──────────────────────────────
-    # Priority: magic bytes > Content-Type > Content-Disposition > URL path
-
+    # Determine extension: magic bytes > Content-Type > Content-Disposition > URL path
     magic_map = [
-        (b"%PDF",                 ".pdf"),
-        (b"PK\x03\x04",          ".docx"),
-        (b"\xd0\xcf\x11\xe0",    ".doc"),
+        (b"%PDF",              ".pdf"),
+        (b"PK\x03\x04",      ".docx"),
+        (b"\xd0\xcf\x11\xe0", ".doc"),
     ]
     ext = ""
     for magic, candidate in magic_map:
@@ -182,11 +273,11 @@ def _download_file(url: str, dest_dir: Path) -> Path:
 
     if not ext:
         ct_map = {
-            "application/pdf":   ".pdf",
+            "application/pdf": ".pdf",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
             "application/msword": ".doc",
-            "text/plain":        ".txt",
-            "text/markdown":     ".md",
+            "text/plain": ".txt",
+            "text/markdown": ".md",
         }
         for mime, candidate in ct_map.items():
             if mime in ct_header:
@@ -196,19 +287,22 @@ def _download_file(url: str, dest_dir: Path) -> Path:
     if not ext and cd_header:
         m = re.search(r'filename[^;=\n]*=[\'"]?([^\'";\n]+)', cd_header, re.IGNORECASE)
         if m:
-            ext = Path(m.group(1).strip()).suffix.lower()
+            candidate = Path(m.group(1).strip()).suffix.lower()
+            if candidate in SUPPORTED_EXTS:
+                ext = candidate
 
     if not ext:
-        ext = Path(urlparse(url).path).suffix.lower()
+        candidate = Path(urlparse(current).path).suffix.lower()
+        if candidate in SUPPORTED_EXTS:
+            ext = candidate
 
-    if not ext:
+    if ext not in SUPPORTED_EXTS:
         ext = ".pdf"
-        logger.warning("Could not detect file type — defaulting to .pdf")
+        logger.warning("Could not detect a supported file type - defaulting to .pdf")
 
-    # ── Step 4: rename to final path ─────────────────────────────
     dest = raw.with_name("document" + ext)
     raw.rename(dest)
-    logger.success(f"Downloaded → {dest.name} ({size_kb} KB)")
+    logger.success(f"Downloaded -> {dest.name} ({size_kb} KB)")
     return dest
 
 
@@ -347,38 +441,82 @@ def query(req: QueryRequest):
 
 @app.post("/ingest")
 async def ingest(files: list[UploadFile] = File(...)):
-    from app.ingestion import ingest_directory, save_chunks
-    from app.retriever import Retriever
-
     if not files:
         raise HTTPException(400, "No files provided")
 
+    # Validate every filename before touching disk. Files are stored directly
+    # under DOCS_DIR using only a sanitized basename (no traversal).
+    docs_root = DOCS_DIR.resolve()
+    docs_root.mkdir(parents=True, exist_ok=True)
+    destinations: list[tuple[UploadFile, Path]] = []
     for upload in files:
-        dest = DOCS_DIR / upload.filename
-        with dest.open("wb") as f:
-            shutil.copyfileobj(upload.file, f)
+        try:
+            safe_name = sanitize_upload_filename(upload.filename, allowed_exts=SUPPORTED_EXTS)
+        except UnsupportedFilenameError as exc:
+            raise HTTPException(400, str(exc))
+        dest = (docs_root / safe_name).resolve()
+        if dest.parent != docs_root:
+            raise HTTPException(400, "Invalid upload path")
+        destinations.append((upload, dest))
 
-    chunks = ingest_directory(DOCS_DIR, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
-    if not chunks:
-        raise HTTPException(422, "No text could be extracted.")
+    # Stage uploads first: nothing is written into the live docs directory
+    # until every file passes validation and the size limit.
+    written: list[tuple[Path, Path | None]] = []
+    with tempfile.TemporaryDirectory(prefix=".upload-", dir=docs_root) as staging:
+        staging_root = Path(staging)
+        staged: list[tuple[Path, Path]] = []
+        for index, (upload, dest) in enumerate(destinations):
+            staged_path = staging_root / f"{index}.tmp"
+            try:
+                write_stream_limited(
+                    iter(lambda: upload.file.read(1024 * 1024), b""),
+                    staged_path,
+                    MAX_UPLOAD_BYTES,
+                )
+            except FileTooLargeError as exc:
+                raise HTTPException(413, str(exc))
+            staged.append((staged_path, dest))
 
-    save_chunks(chunks, CHUNKS_PATH)
-    new_retriever = Retriever(model_name=EMBED_MODEL)
-    new_retriever.build_index(chunks)
-    new_retriever.save(INDEX_PATH, CHUNKS_PATH)
-    state.retriever = new_retriever
+        try:
+            for index, (staged_path, dest) in enumerate(staged):
+                backup: Path | None = None
+                if dest.exists():
+                    backup = staging_root / f"{index}.bak"
+                    dest.replace(backup)
+                staged_path.replace(dest)
+                written.append((dest, backup))
+
+            from app.ingestion import ingest_directory, save_chunks
+            from app.retriever import Retriever
+
+            chunks = ingest_directory(docs_root, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+            if not chunks:
+                raise HTTPException(422, "No text could be extracted.")
+
+            save_chunks(chunks, CHUNKS_PATH)
+            new_retriever = Retriever(model_name=EMBED_MODEL)
+            new_retriever.build_index(chunks)
+            new_retriever.save(INDEX_PATH, CHUNKS_PATH)
+            state.retriever = new_retriever
+        except BaseException:
+            # Roll back uploads (restoring any overwritten originals) when the
+            # rebuild fails, so a rejected batch leaves docs intact.
+            for dest, backup in reversed(written):
+                try:
+                    if backup is not None and backup.exists():
+                        backup.replace(dest)
+                    elif dest.exists():
+                        dest.unlink()
+                except OSError:
+                    pass
+            raise
     return {"message": "Index rebuilt", "total_chunks": len(chunks)}
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app.main:app", host=os.getenv("API_HOST", "0.0.0.0"), port=int(os.getenv("API_PORT", "8000")))
 
 
 @app.post("/query-file", response_model=QueryResponse)
 async def query_file(
     file: UploadFile = File(...),
-    questions: str = "",
+    questions: str = Form(""),
 ):
     """
     Upload a file directly + questions as a JSON array string.
@@ -392,20 +530,36 @@ async def query_file(
 
     try:
         question_list = json.loads(questions)
-        if not isinstance(question_list, list) or not question_list:
+        if (
+            not isinstance(question_list, list)
+            or not question_list
+            or len(question_list) > 50
+            or not all(isinstance(q, str) for q in question_list)
+        ):
             raise ValueError
     except Exception:
         raise HTTPException(400, 'questions must be a JSON array e.g. ["What is X?", "What is Y?"]')
 
+    try:
+        safe_name = sanitize_upload_filename(file.filename, allowed_exts=SUPPORTED_EXTS)
+    except UnsupportedFilenameError as exc:
+        raise HTTPException(400, str(exc))
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        suffix = Path(file.filename).suffix.lower() or ".pdf"
-        dest = tmp_dir / ("document" + suffix)
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        dest = tmp_dir / ("document" + Path(safe_name).suffix.lower())
+        try:
+            write_stream_limited(
+                iter(lambda: file.file.read(1024 * 1024), b""),
+                dest,
+                MAX_UPLOAD_BYTES,
+            )
+        except FileTooLargeError as exc:
+            raise HTTPException(413, str(exc))
 
-        snippet = dest.read_bytes()[:8]
-        if b"<html" in snippet.lower():
+        with dest.open("rb") as fh:
+            snippet = fh.read(256).lower()
+        if b"<html" in snippet or b"<!doct" in snippet:
             raise HTTPException(400, "Uploaded file appears to be HTML, not a document.")
 
         retriever, chunks = _build_temp_retriever(dest)
@@ -450,12 +604,26 @@ async def query_file(
             logger.success(f"  Q: {question[:70]}")
 
     return QueryResponse(
-        url=f"upload://{file.filename}",
-        filename=file.filename,
+        url=f"upload://{safe_name}",
+        filename=safe_name,
         total_chunks_indexed=len(chunks),
         results=results,
     )
 
 
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app.main:app", host=os.getenv("API_HOST", "0.0.0.0"), port=int(os.getenv("API_PORT", "8000")))
 
-app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="static")
+
+# Serve the built SPA when present. The API stays importable (and testable)
+# before the frontend has been built.
+_CLIENT_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _CLIENT_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(_CLIENT_DIST), html=True), name="static")
+else:
+    logger.warning(
+        "Frontend build not found at %s - serving API only. "
+        "Run 'npm run build' in frontend/ to bundle the UI.",
+        _CLIENT_DIST,
+    )

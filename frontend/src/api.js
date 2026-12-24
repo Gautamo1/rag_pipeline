@@ -1,4 +1,6 @@
-const API_BASE = import.meta.env.VITE_API_BASE || "/api";
+// Dev: Vite proxies /api -> backend (see vite.config.js).
+// Prod (single-port FastAPI static mount): call the API at the same origin root.
+const API_BASE = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? "/api" : "");
 
 export async function checkHealth({ timeoutMs = 1500 } = {}) {
   const controller = new AbortController();
